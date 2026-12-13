@@ -211,6 +211,7 @@ let renderSheet = () => {
 	if (location === null) return ``
 
 	let isFloor = isFloorLocation(location)
+	let isHeld = isHeldLocation(location)
 	let space = getSpace(state, location)
 	let now = new Date()
 	let entryBlocks = space.entries.map(entry => {
@@ -234,9 +235,9 @@ let renderSheet = () => {
 	let options = `<option value="">Choose a product\u2026</option>` + sortProducts(availableProducts).map(product => `<option value="${product.id}">${makeSafeForHtml(makeProductHeading(product))}</option>`).join(``)
 	let addProductControl = space.isUnavailable === true ? `` : availableProducts.length === 0 ? `<p class="note">${state.products.length === 0 ? `Add products on the Products tab first.` : `Every product is already in this space.`}</p>` : `<label>Add a product to this space<select onchange="addProductToSpaceChosen(this.value)">${options}</select></label>`
 	let unfinishedControl = space.entries.length === 0 ? `` : `<label class="check-row"><input type="checkbox"${space.isUnfinished === true ? ` checked` : ``} onchange="toggleSpaceUnfinished(this.checked)">Unfinished pallet</label>`
-	let unavailableControl = isFloor || space.entries.length > 0 ? `` : `<label class="check-row"><input type="checkbox"${space.isUnavailable === true ? ` checked` : ``} onchange="toggleSpaceUnavailable(this.checked)">Location unavailable (hides this space)</label>${space.isUnavailable === true ? `<p class="note">To bring it back later, open the Rooms tab and choose Restore.</p>` : ``}`
-	let emptyButton = space.entries.length === 0 ? `` : `<button class="danger" onclick="clearSpace()">Empty this space</button>`
-	let holdDropControl = space.isUnavailable === true ? `` : space.entries.length > 0 ? `<div class="sheet-actions"><button onclick="holdSpaceHere()">Hold</button></div>` : `<div class="sheet-actions"><button class="primary" onclick="openDropModal()"${state.heldSpaces.length === 0 ? ` disabled` : ``}>Drop (${state.heldSpaces.length})</button></div>`
+	let unavailableControl = isFloor || isHeld || space.entries.length > 0 ? `` : `<label class="check-row"><input type="checkbox"${space.isUnavailable === true ? ` checked` : ``} onchange="toggleSpaceUnavailable(this.checked)">Location unavailable (hides this space)</label>${space.isUnavailable === true ? `<p class="note">To bring it back later, open the Rooms tab and choose Restore.</p>` : ``}`
+	let emptyButton = space.entries.length === 0 ? `` : `<button class="danger" onclick="clearSpace()">${isHeld ? `Remove this pallet` : `Empty this space`}</button>`
+	let holdDropControl = isHeld || space.isUnavailable === true ? `` : space.entries.length > 0 ? `<div class="sheet-actions"><button onclick="holdSpaceHere()">Hold</button></div>` : `<div class="sheet-actions"><button class="primary" onclick="openDropModal()"${state.heldSpaces.length === 0 ? ` disabled` : ``}>Drop (${state.heldSpaces.length})</button></div>`
 
 	return `<div class="sheet-backdrop" onclick="closeSheet()"></div><div class="sheet"><div class="sheet-header"><h2>${makeSafeForHtml(makeSpaceLabel(state, location))}</h2><button onclick="closeSheet()" aria-label="Close">\u2715</button></div>${holdDropControl}${viewState.heldModal === null ? renderMessage() : ``}${entryBlocks}${unfinishedControl}${addProductControl}${unavailableControl}${emptyButton}</div>`
 }
@@ -255,10 +256,11 @@ let renderHeldModal = () => {
 	let targetLocation = viewState.heldModal.targetLocation
 	let isDropMode = targetLocation !== null
 	let title = isDropMode ? `Drop into ${makeSpaceLabel(state, targetLocation)}` : `Held (${state.heldSpaces.length})`
-	let tiles = state.heldSpaces.map((space, heldIndex) => renderSpaceTile(space, isDropMode ? `dropHeldSpaceHere(${heldIndex})` : `noteHeldView()`, `Held pallet ${heldIndex + 1}`)).join(``)
-	let content = state.heldSpaces.length === 0 ? `<p class="note">Nothing is held. Open an occupied space and tap Hold to move its pallet here.</p>` : `<div class="held-grid">${tiles}</div>`
+	let tiles = state.heldSpaces.map((space, heldIndex) => renderSpaceTile(space, isDropMode ? `dropHeldSpaceHere(${heldIndex})` : `openHeldSpace(${heldIndex})`, `Held pallet ${heldIndex + 1}`)).join(``)
+	let actions = state.heldSpaces.length === 0 ? `` : `<div class="sheet-actions"><button id="copy-held-button" onclick="copyHeldStockText()">Copy held stock</button>${isDropMode ? `` : `<button class="danger" onclick="clearHeldConfirm()">Clear all held</button>`}</div>`
+	let content = state.heldSpaces.length === 0 ? `<p class="note">Nothing is held. Open an occupied space and tap Hold to move its pallet here.</p>` : `<div class="held-grid">${tiles}</div>${actions}`
 
-	return `<div class="sheet-backdrop held-backdrop" onclick="closeHeldModal()"></div><div class="sheet held-modal"><div class="sheet-header"><h2>${makeSafeForHtml(title)}</h2><button onclick="closeHeldModal()" aria-label="Close">\u2715</button></div>${isDropMode ? `<p class="note">Tap a held pallet to place it here.</p>` : ``}${renderMessage()}${content}</div>`
+	return `<div class="sheet-backdrop held-backdrop" onclick="closeHeldModal()"></div><div class="sheet held-modal"><div class="sheet-header"><h2>${makeSafeForHtml(title)}</h2><button onclick="closeHeldModal()" aria-label="Close">\u2715</button></div>${isDropMode ? `<p class="note">Tap a held pallet to place it here.</p>` : state.heldSpaces.length === 0 ? `` : `<p class="note">Tap a held pallet to edit it.</p>`}${renderMessage()}${content}</div>`
 }
 
 // Redraws only the part of the Overview under the search box, so the box itself is never replaced while the person types.
@@ -322,27 +324,35 @@ let openSpace = (roomIndex, rackIndex, spaceIndex) => {
 
 // Closing the sheet of a floor space that was left empty removes that space, so the floor never keeps unused tiles.
 let closeSheet = () => {
-	let wasFloorSpaceRemoved = removeFloorSpaceIfEmpty(state, viewState.openLocation)
+	let location = viewState.openLocation
+	let wasSpaceRemoved = removeEmptyFloorOrHeldSpace(state, location)
 
 	viewState.openLocation = null
 	viewState.editingProductId = null
 
-	if (wasFloorSpaceRemoved) return commitChange(``)
+	if (isHeldLocation(location)) reopenHeldView()
+	if (wasSpaceRemoved) return commitChange(``)
 
 	viewState.message = ``
 	render()
 }
 
-// Removes the open floor space once it is empty and closes its sheet. Called after anything that can empty a space.
-let removeOpenFloorSpaceIfEmpty = () => {
-	if (removeFloorSpaceIfEmpty(state, viewState.openLocation)) viewState.openLocation = null
+// Removes the open floor space or held pallet once it is empty and closes its sheet, going back to the held list for a held pallet. Called after anything that can empty a space.
+let removeOpenEmptySpace = () => {
+	let location = viewState.openLocation
+
+	if (!removeEmptyFloorOrHeldSpace(state, location)) return
+
+	viewState.openLocation = null
+
+	if (isHeldLocation(location)) reopenHeldView()
 }
 
 let holdSpaceHere = () => {
 	let result = holdSpace(state, viewState.openLocation)
 
 	if (result.isOk) {
-		removeFloorSpaceIfEmpty(state, viewState.openLocation)
+		removeEmptyFloorOrHeldSpace(state, viewState.openLocation)
 		viewState.openLocation = null
 	}
 
@@ -357,22 +367,33 @@ let openDropModal = () => {
 	render()
 }
 
-let openHeldView = () => {
+let reopenHeldView = () => {
 	viewState.heldModal = {
 		targetLocation: null
 	}
+}
+
+let openHeldView = () => {
+	reopenHeldView()
 	viewState.message = ``
 	render()
+}
+
+// A held pallet is edited in the same sheet as any space. The held list is closed while it is open, because it would sit on top of the sheet, and comes back when the sheet is closed.
+let openHeldSpace = (heldIndex) => {
+	viewState.heldModal = null
+	openSpace(0, heldAreaIndex, heldIndex)
+}
+
+let clearHeldConfirm = () => {
+	if (!confirm(`Clear all ${state.heldSpaces.length} held ${state.heldSpaces.length === 1 ? `pallet` : `pallets`} and delete everything on ${state.heldSpaces.length === 1 ? `it` : `them`}? This cannot be undone.`)) return
+
+	handleResult(clearHeldSpaces(state))
 }
 
 let closeHeldModal = () => {
 	viewState.heldModal = null
 	viewState.message = ``
-	render()
-}
-
-let noteHeldView = () => {
-	viewState.message = `Open an empty space and tap Drop to place a held pallet.`
 	render()
 }
 
@@ -464,15 +485,15 @@ let removeEntryConfirm = (productId) => {
 	if (entry.batches.length > 0 && !confirm(`Remove ${findProduct(state, productId).name} and its batches from this space?`)) return
 
 	removeProductFromSpace(state, viewState.openLocation, productId)
-	removeOpenFloorSpaceIfEmpty()
+	removeOpenEmptySpace()
 	commitChange(``)
 }
 
 let clearSpace = () => {
-	if (!confirm(`Empty this space and delete everything in it?`)) return
+	if (!confirm(isHeldLocation(viewState.openLocation) ? `Remove this held pallet and delete everything on it?` : `Empty this space and delete everything in it?`)) return
 
 	emptySpace(state, viewState.openLocation)
-	removeOpenFloorSpaceIfEmpty()
+	removeOpenEmptySpace()
 	commitChange(``)
 }
 
@@ -611,20 +632,33 @@ let copyWithHiddenTextBox = (text) => {
 	}
 }
 
-let copyStockText = () => {
-	let timestampText = new Date().toLocaleString(`en-AU`, {
-		year: `numeric`,
-		month: `2-digit`,
-		day: `2-digit`,
-		hour: `numeric`,
-		minute: `2-digit`
-	})
-	let stockText = makeStockText(state, timestampText)
-	let showResult = (didCopy) => flashCopyLabel(didCopy ? `Copied` : `Copy failed`)
+let makeTimestampText = () => new Date().toLocaleString(`en-AU`, {
+	year: `numeric`,
+	month: `2-digit`,
+	day: `2-digit`,
+	hour: `numeric`,
+	minute: `2-digit`
+})
 
-	if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(stockText).then(() => showResult(true), () => showResult(copyWithHiddenTextBox(stockText)))
-	else showResult(copyWithHiddenTextBox(stockText))
+let copyTextToClipboard = (text, showResult) => {
+	if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => showResult(true), () => showResult(copyWithHiddenTextBox(text)))
+	else showResult(copyWithHiddenTextBox(text))
 }
+
+let copyStockText = () => copyTextToClipboard(makeStockText(state, makeTimestampText()), (didCopy) => flashCopyLabel(didCopy ? `Copied` : `Copy failed`))
+
+// The button of the held list shows the result itself and goes back to its normal label, without a redraw that would reset the list.
+let copyHeldStockText = () => copyTextToClipboard(makeHeldStockText(state, makeTimestampText()), (didCopy) => {
+	let buttonElement = document.getElementById(`copy-held-button`)
+
+	if (buttonElement) buttonElement.textContent = didCopy ? `Copied` : `Copy failed`
+
+	setTimeout(() => {
+		let resetElement = document.getElementById(`copy-held-button`)
+
+		if (resetElement) resetElement.textContent = `Copy held stock`
+	}, 2000)
+})
 
 let loaded = loadState()
 

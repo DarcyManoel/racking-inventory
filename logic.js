@@ -58,7 +58,12 @@ let makeLocation = (roomIndex, rackIndex, spaceIndex) => {
 
 let isFloorLocation = (location) => location.rackIndex === floorAreaIndex
 
-let getSpace = (state, location) => isFloorLocation(location) ? state.rooms[location.roomIndex].floorSpaces[location.spaceIndex] : state.rooms[location.roomIndex].racks[location.rackIndex].spaces[location.spaceIndex]
+// The rack index used in a location to mean a held pallet, where the space number is the position in the held list. The room index is not used for it.
+let heldAreaIndex = -2
+
+let isHeldLocation = (location) => location.rackIndex === heldAreaIndex
+
+let getSpace = (state, location) => isHeldLocation(location) ? state.heldSpaces[location.spaceIndex] : isFloorLocation(location) ? state.rooms[location.roomIndex].floorSpaces[location.spaceIndex] : state.rooms[location.roomIndex].racks[location.rackIndex].spaces[location.spaceIndex]
 
 // Calls the callback with every space in every room, or only in the room at roomIndexFilter when one is given, rack spaces first and then floor spaces, together with its location.
 let forEachSpace = (state, callback, roomIndexFilter) => state.rooms.forEach((room, roomIndex) => {
@@ -219,11 +224,13 @@ let addFloorSpace = (state, roomIndex) => {
 	return makeResult(true, ``)
 }
 
-// A floor space only exists while it holds something, so an empty one is removed straight away. Returns whether it was removed, so the caller can close the sheet that showed it. Rack spaces are fixed in place and are never removed.
-let removeFloorSpaceIfEmpty = (state, location) => {
-	if (!isFloorLocation(location) || getSpace(state, location).entries.length > 0) return false
+// A floor space or a held pallet only exists while it holds something, so an empty one is removed straight away. Returns whether it was removed, so the caller can close the sheet that showed it. Rack spaces are fixed in place and are never removed.
+let removeEmptyFloorOrHeldSpace = (state, location) => {
+	if (!isFloorLocation(location) && !isHeldLocation(location)) return false
+	if (getSpace(state, location).entries.length > 0) return false
 
-	state.rooms[location.roomIndex].floorSpaces.splice(location.spaceIndex, 1)
+	if (isHeldLocation(location)) state.heldSpaces.splice(location.spaceIndex, 1)
+	else state.rooms[location.roomIndex].floorSpaces.splice(location.spaceIndex, 1)
 
 	return true
 }
@@ -461,6 +468,8 @@ let determineSpaceStatus = (space) => {
 
 // The room name is only included when there is more than one room, so a single-room inventory reads the same as before. The floor is one amorphous location, so its spaces are not numbered and share the label Floor.
 let makeSpaceLabel = (state, location) => {
+	if (isHeldLocation(location)) return `Held pallet ${location.spaceIndex + 1}`
+
 	let room = state.rooms[location.roomIndex]
 	let roomPrefix = state.rooms.length > 1 ? `${room.name}, ` : ``
 
@@ -568,6 +577,18 @@ let makeStockSectionLines = (summaries, now = new Date()) => {
 
 	return lines
 }
+
+// Removes every held pallet and everything on it.
+let clearHeldSpaces = (state) => {
+	if (state.heldSpaces.length === 0) return makeResult(false, `Nothing is held.`)
+
+	state.heldSpaces = []
+
+	return makeResult(true, ``)
+}
+
+// The stock text for only the held pallets, in the same form as one section of the full stock text.
+let makeHeldStockText = (state, timestampText, now = new Date()) => [timestampText, ``, `Held`, ...makeStockSectionLines(summariseHeldStock(state), now)].join(`\n`)
 
 // Plain text of the stock list for pasting elsewhere. It starts with the timestamp, then one section per room that has stock, headed by the room name, then a Held section for held pallets if there are any. Within a section only products in it are listed, the product with the oldest batch first, with their batches combined, oldest first, and no locations. Rooms with no stocked products are left out.
 let makeStockText = (state, timestampText, now = new Date()) => {

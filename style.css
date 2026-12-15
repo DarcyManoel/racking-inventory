@@ -7,6 +7,7 @@
 	--colour-brown: hsl(30 75% 35%);
 	--colour-danger: #ff6b61;
 	--colour-muted: #98a2b0;
+	--colour-success: #46c28a;
 	--colour-surface: #1a1f26;
 	--colour-text: #e8ecf1;
 	--colour-warning: #e0a030;
@@ -74,6 +75,11 @@ select {
 	min-height: 44px;
 	padding: 0 12px;
 	width: 100%;
+
+	&:disabled {
+		cursor: default;
+		opacity: 0.5;
+	}
 }
 
 select {
@@ -162,6 +168,26 @@ main {
 	border-radius: 10px;
 	margin: 0 0 12px;
 	padding: 10px 12px;
+}
+
+.banner {
+	background: color-mix(in srgb, var(--colour-danger) 30%, var(--colour-surface));
+	border: 1px solid var(--colour-danger);
+	border-radius: 10px;
+	bottom: calc(80px + env(safe-area-inset-bottom));
+	cursor: pointer;
+	left: 16px;
+	margin: 0 auto;
+	max-width: 480px;
+	padding: 12px 14px;
+	position: fixed;
+	right: 16px;
+	z-index: 20;
+
+	&.success {
+		background: color-mix(in srgb, var(--colour-success) 30%, var(--colour-surface));
+		border-color: var(--colour-success);
+	}
 }
 
 .note {
@@ -678,7 +704,8 @@ main {
 	position: fixed;
 	z-index: 10;
 
-	&.held-backdrop {
+	&.held-backdrop,
+	&.prompt-backdrop {
 		z-index: 12;
 	}
 }
@@ -706,12 +733,38 @@ main {
 		width: 480px;
 	}
 
-	&.held-modal {
+	&.held-modal,
+	&.prompt-modal {
 		z-index: 13;
 
 		@media (min-width: 800px) {
 			width: 520px;
 		}
+	}
+
+	>.sync-row {
+		align-items: center;
+		display: flex;
+		gap: 12px;
+		margin: 12px 0;
+
+		>button {
+			flex: none;
+			width: 150px;
+		}
+
+		>.check-row {
+			flex: 1;
+		}
+	}
+
+	>.section-heading {
+		margin-top: 20px;
+	}
+
+	>.change-list {
+		margin: 8px 0 0;
+		padding-left: 20px;
 	}
 
 	>.sheet-actions {
@@ -833,7 +886,8 @@ main {
 		}
 	}
 
-	>.check-row {
+	>.check-row,
+	>.sync-row>.check-row {
 		align-items: center;
 		display: flex;
 		gap: 10px;

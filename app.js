@@ -14,7 +14,13 @@ let viewState = {
 	productEdit: null,
 	copyLabel: `Copy stock`,
 	rackScrollPositions: {},
-	switchScrollPositions: {}
+	switchScrollPositions: {},
+	isSyncing: false,
+	isTransferOpen: false,
+	replacePrompt: null,
+	isPushQueued: false,
+	banner: null,
+	bannerTimeoutId: null
 }
 
 // Escapes user-entered names and batch codes so they cannot break the page markup.
@@ -24,13 +30,41 @@ let makeSwatchHtml = (product) => `<span class="swatch ${determineProductColour(
 
 let makeColourOptionsHtml = (selectedColour) => productColourRows.map(([value, label]) => `<option value="${value}"${value === (selectedColour || ``) ? ` selected` : ``}>${label}</option>`).join(``)
 
-let commitChange = (message) => {
+// Saves and redraws after every change. With push every change switched on, the change is also sent to the server, except when it just came from the server (shouldAutoPush false).
+let commitChange = (message, shouldAutoPush = true) => {
 	viewState.saveFailed = !saveState(state).isOk
 	viewState.message = message || ``
 	render()
+
+	if (shouldAutoPush && loadFlag(autoPushKey)) requestAutoPush()
 }
 
 let handleResult = (result) => commitChange(result.isOk ? `` : result.message)
+
+// The floating result of a push or a pull. It is drawn into its own holder, so it can be shown and removed without a redraw of the page that would interrupt typing.
+let renderBanner = () => viewState.banner === null ? `` : `<div class="banner ${viewState.banner.isSuccess ? `success` : ``}" role="status" onclick="dismissBanner()">${makeSafeForHtml(viewState.banner.message)}</div>`
+
+let updateBannerHolder = () => {
+	let holderElement = document.getElementById(`banner-holder`)
+
+	if (holderElement) holderElement.innerHTML = renderBanner()
+}
+
+let dismissBanner = () => {
+	clearTimeout(viewState.bannerTimeoutId)
+	viewState.banner = null
+	updateBannerHolder()
+}
+
+let showBanner = (message, isSuccess) => {
+	clearTimeout(viewState.bannerTimeoutId)
+	viewState.banner = {
+		message: message,
+		isSuccess: isSuccess
+	}
+	viewState.bannerTimeoutId = setTimeout(dismissBanner, bannerDurationMillis)
+	updateBannerHolder()
+}
 
 let renderMessage = () => viewState.message === `` ? `` : `<p class="message">${makeSafeForHtml(viewState.message)}</p>`
 
@@ -182,10 +216,34 @@ let renderStockTab = () => {
 	return stockedHtml + unstockedHtml === `` ? `<p class="message">No products yet. Add them on the Products tab.</p>` : stockedHtml + unstockedHtml
 }
 
+// Everything that moves data in or out, in one sheet opened from the header: copying the stock list, the backup file, and the server sync. The token boxes show the tokens saved on this device as plain text, and the read-only box is unavailable while a read-write token is saved. Both sync buttons are disabled while a request is in flight.
+let renderTransferSheet = () => {
+	if (!viewState.isTransferOpen) return ``
+
+	let disabledAttribute = viewState.isSyncing ? ` disabled` : ``
+	let readDisabledAttribute = loadRelayToken(relayWriteTokenKey) === `` ? `` : ` disabled`
+	let tokenAttributes = `type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"`
+
+	return `<div class="sheet-backdrop" onclick="closeTransferSheet()"></div><div class="sheet"><div class="sheet-header"><h2>Share</h2><button onclick="closeTransferSheet()" aria-label="Close">\u2715</button></div>${renderMessage()}<h2 class="section-heading">Stock list</h2><p class="note">Copies the stock list as text, ready to paste somewhere else.</p><div class="add-row"><button id="copy-stock-button" onclick="copyStockText()">${makeSafeForHtml(viewState.copyLabel)}</button></div><h2 class="section-heading">Backup</h2><p class="note">Data lives only in this browser on this device. Export a copy now and then, and keep it somewhere safe.</p><div class="add-row"><button onclick="exportBackup()">Export backup</button><label class="button">Import backup<input type="file" accept="application/json" onchange="importBackup(event)" hidden></label></div><h2 class="section-heading">Server sync</h2><p class="note">Push sends this inventory to your relay server and needs the read-write token. Pull replaces this device's inventory with the server's copy and works with either token. Tokens save as you type. They stay on this device and are never part of a backup or a push.</p><label for="relay-read-token-input">Read-only token</label><div class="add-row"><input id="relay-read-token-input" ${tokenAttributes} value="${makeSafeForHtml(loadRelayToken(relayReadTokenKey))}"${readDisabledAttribute} oninput="handleRelayTokenInput()"></div><label for="relay-write-token-input">Read-write token</label><div class="add-row"><input id="relay-write-token-input" ${tokenAttributes} value="${makeSafeForHtml(loadRelayToken(relayWriteTokenKey))}" oninput="handleRelayTokenInput()"></div><div class="sync-row"><button class="primary" onclick="pushStateToServer()"${disabledAttribute}>${viewState.isSyncing ? `Syncing\u2026` : `Push to server`}</button><label class="check-row"><input type="checkbox"${loadFlag(autoPushKey) ? ` checked` : ``} onchange="toggleAutoPush(this.checked)">Push every change</label></div><div class="sync-row"><button onclick="pullStateFromServer()"${disabledAttribute}>Pull from server</button><label class="check-row"><input type="checkbox"${loadFlag(autoPullKey) ? ` checked` : ``} onchange="toggleAutoPull(this.checked)">Pull when the page loads</label></div><p class="note">Pulling, by hand or on load, still asks before replacing anything that differs. Results show in a banner at the bottom of the page.</p></div>`
+}
+
+// Shown over the sheet before an import or a pull replaces the inventory. It lists what would change, offers an export of the current inventory first, and for a pull has a box to stop offering that export.
+let renderReplacePrompt = () => {
+	if (viewState.replacePrompt === null) return ``
+
+	let isServer = viewState.replacePrompt.source === `server`
+	let isSkippingExport = loadFlag(skipSyncExportPromptKey)
+	let changeItems = viewState.replacePrompt.changeLines.map(line => `<li>${makeSafeForHtml(line)}</li>`).join(``)
+	let exportControl = isServer && isSkippingExport ? `` : `<p class="note">Export the current inventory first if you might want it back.</p><div class="sheet-actions"><button id="export-first-button" onclick="exportBeforeReplace()">Export current inventory</button></div>`
+	let skipControl = isServer ? `<label class="check-row"><input type="checkbox"${isSkippingExport ? ` checked` : ``} onchange="toggleSkipSyncExportPrompt(this.checked)">Don't offer the export when syncing</label>` : ``
+
+	return `<div class="sheet-backdrop prompt-backdrop" onclick="closeReplacePrompt()"></div><div class="sheet prompt-modal"><div class="sheet-header"><h2>Replace this inventory?</h2><button onclick="closeReplacePrompt()" aria-label="Close">\u2715</button></div><p class="note">Replacing it with ${isServer ? `the server copy` : `this backup`} would change:</p><ul class="change-list">${changeItems}</ul>${exportControl}${skipControl}<div class="sheet-actions"><button onclick="closeReplacePrompt()">Cancel</button><button class="primary" onclick="replaceStateFromPrompt()">Replace</button></div></div>`
+}
+
 let renderProductsTab = () => {
 	let rows = sortProducts(state.products).map(product => `<li><button class="product-name" onclick="openProductEdit(${product.id})" aria-label="Edit ${makeSafeForHtml(product.name)}">${makeSwatchHtml(product)}${makeSafeForHtml(product.name)}</button><button class="danger" onclick="removeProductConfirm(${product.id})">Remove</button></li>`).join(``)
 
-	return `${viewState.productEdit === null ? renderMessage() : ``}<form class="add-row" onsubmit="submitProduct();return false"><input id="product-name-input" placeholder="New product name" autocomplete="off"><select id="product-colour-input" aria-label="Colour">${makeColourOptionsHtml(``)}</select><button class="primary">Add</button></form><ul class="item-list product-list">${rows}</ul><h2>Backup</h2><p class="note">Data lives only in this browser on this device. Export a copy now and then, and keep it somewhere safe.</p><div class="add-row"><button onclick="exportBackup()">Export backup</button><label class="button">Import backup<input type="file" accept="application/json" onchange="importBackup(event)" hidden></label></div>`
+	return `${viewState.productEdit === null ? renderMessage() : ``}<form class="add-row" onsubmit="submitProduct();return false"><input id="product-name-input" placeholder="New product name" autocomplete="off"><select id="product-colour-input" aria-label="Colour">${makeColourOptionsHtml(``)}</select><button class="primary">Add</button></form><ul class="item-list product-list">${rows}</ul>`
 }
 
 // Each room with its racks (rename, remove, restore unavailable locations) and a form to add a rack, then a form to add a room.
@@ -287,7 +345,7 @@ let render = () => {
 	let warning = viewState.loadWarning === `` ? `` : `<p class="message">${makeSafeForHtml(viewState.loadWarning)}</p>`
 	let tabButtons = [[`overview`, `Overview`], [`stock`, `Stock`], [`products`, `Products`], [`rooms`, `Rooms`]].map(([tabName, tabLabel]) => `<button class="${viewState.tab === tabName ? `selected` : ``}" onclick="switchTab(\`${tabName}\`)">${tabLabel}</button>`).join(``)
 
-	document.getElementById(`app`).innerHTML = `<header class="app-header"><h1>Racking Inventory</h1><div class="header-actions"><span class="save-status ${viewState.saveFailed ? `failed` : ``}">${saveText}</span><button id="copy-stock-button" onclick="copyStockText()">${makeSafeForHtml(viewState.copyLabel)}</button></div></header>${warning}<main>${tabContent}</main><nav class="tab-bar">${tabButtons}</nav>${renderSheet()}${renderHeldModal()}${renderProductEditSheet()}`
+	document.getElementById(`app`).innerHTML = `<header class="app-header"><h1>Racking Inventory</h1><div class="header-actions"><span class="save-status ${viewState.saveFailed ? `failed` : ``}">${saveText}</span><button onclick="openTransferSheet()">Share</button></div></header>${warning}<main>${tabContent}</main><nav class="tab-bar">${tabButtons}</nav>${renderSheet()}${renderHeldModal()}${renderProductEditSheet()}${renderTransferSheet()}${renderReplacePrompt()}<div id="banner-holder">${renderBanner()}</div>`
 
 	sheetElement = document.querySelector(`.sheet`)
 	if (sheetElement) sheetElement.scrollTop = sheetScrollTopPx
@@ -574,24 +632,211 @@ let importBackup = (event) => {
 	let reader = new FileReader()
 
 	reader.onload = () => {
+		let importedState = null
+
 		try {
-			let importedState = upgradeState(JSON.parse(reader.result))
-			let validation = validateImportedState(importedState)
-
-			if (!validation.isOk) return commitChange(validation.message)
-			if (!confirm(`Replace everything with this backup?`)) return
-
-			state = importedState
-			viewState.rackScrollPositions = {}
-			viewState.openLocation = null
-			viewState.heldModal = null
-			commitChange(`Backup imported.`)
+			importedState = upgradeState(JSON.parse(reader.result))
 		} catch (error) {
-			commitChange(`That file could not be read as JSON.`)
+			return showTransferMessage(`That file could not be read as JSON.`)
 		}
+
+		let validation = validateImportedState(importedState)
+
+		if (!validation.isOk) return showTransferMessage(validation.message)
+
+		askToReplaceState(importedState, `backup`)
 	}
 	reader.readAsText(file)
 }
+
+let openTransferSheet = () => {
+	viewState.isTransferOpen = true
+	viewState.message = ``
+	render()
+}
+
+let closeTransferSheet = () => {
+	viewState.isTransferOpen = false
+	viewState.message = ``
+	render()
+}
+
+// For results of transfer actions that leave the inventory unchanged, so the redraw does not go through commitChange and stamp a new saved time. The message shows at the top of the sheet.
+let showTransferMessage = (message) => {
+	viewState.message = message
+	render()
+}
+
+// Where an import or a pull ends up once the incoming inventory has passed the checks. Nothing is replaced until the person confirms in the prompt, and an incoming inventory that matches this one only gets a message.
+let askToReplaceState = (incomingState, source) => {
+	let changes = describeInventoryChanges(state, incomingState)
+
+	if (!changes.hasChanges) return source === `server` ? showBanner(`The server copy matches this inventory, so nothing was changed.`, true) : showTransferMessage(`That backup matches this inventory, so nothing was changed.`)
+
+	viewState.replacePrompt = {
+		incomingState: incomingState,
+		source: source,
+		changeLines: changes.lines
+	}
+	viewState.message = ``
+	render()
+}
+
+let closeReplacePrompt = () => {
+	viewState.replacePrompt = null
+	render()
+}
+
+// The button shows the result itself, without a redraw that would reset the prompt.
+let exportBeforeReplace = () => {
+	let buttonElement = document.getElementById(`export-first-button`)
+
+	exportBackup()
+
+	if (buttonElement) buttonElement.textContent = `Exported`
+}
+
+let toggleSkipSyncExportPrompt = (isChecked) => saveFlag(skipSyncExportPromptKey, isChecked)
+
+let replaceStateFromPrompt = () => {
+	let prompt = viewState.replacePrompt
+
+	state = prompt.incomingState
+	viewState.replacePrompt = null
+	viewState.rackScrollPositions = {}
+	viewState.openLocation = null
+	viewState.heldModal = null
+
+	if (prompt.source === `server`) {
+		commitChange(``, false)
+		showBanner(`Loaded from server.`, true)
+	} else commitChange(`Backup imported.`)
+}
+
+// Runs on every edit of a token box, saving what is typed right away (an empty box removes that token). It never redraws, so typing is not interrupted, and it greys out the read-only box while there is a read-write token.
+let handleRelayTokenInput = () => {
+	let tokenRows = [[relayReadTokenKey, `relay-read-token-input`], [relayWriteTokenKey, `relay-write-token-input`]]
+
+	for (let [tokenKey, inputId] of tokenRows) {
+		let token = document.getElementById(inputId).value.trim()
+
+		if (token === ``) {
+			clearRelayToken(tokenKey)
+			continue
+		}
+
+		let result = saveRelayToken(tokenKey, token)
+
+		if (!result.isOk && viewState.message !== result.message) return showTransferMessage(result.message)
+	}
+
+	document.getElementById(`relay-read-token-input`).disabled = document.getElementById(`relay-write-token-input`).value.trim() !== ``
+}
+
+let endSync = (isAutomatic) => {
+	viewState.isSyncing = false
+
+	if (!isAutomatic || viewState.isTransferOpen) render()
+}
+
+// Auto-push is paused when the saved data could not be read at load, because the empty inventory shown then would replace the server copy.
+let requestAutoPush = () => viewState.loadWarning === `` ? pushStateToServer(true) : showBanner(`Auto-push is paused because the saved data could not be read when the page loaded.`, false)
+
+// Sends the inventory to the server and reports on the banner. An automatic push does not redraw the page, so it never interrupts what the person is doing, and a change made while one is in flight is sent in one more push when it ends.
+let pushStateToServer = async (isAutomatic = false) => {
+	if (viewState.isSyncing) {
+		if (isAutomatic) viewState.isPushQueued = true
+		else showBanner(`Another sync is still running.`, false)
+
+		return
+	}
+
+	let token = loadRelayToken(relayWriteTokenKey)
+
+	if (token === ``) return showBanner(`Pushing needs the read-write token. Enter it first.`, false)
+
+	viewState.isSyncing = true
+
+	if (!isAutomatic) render()
+
+	let reply = await requestRelay(`POST`, token, JSON.stringify(state))
+	let wasAutoPushOn = loadFlag(autoPushKey)
+	let isRejected = reply !== null && reply.status === 401
+
+	if (isRejected) {
+		clearRelayToken(relayWriteTokenKey)
+		saveFlag(autoPushKey, false)
+	}
+
+	endSync(isAutomatic)
+
+	let isPushed = reply !== null && reply.isOk
+	let shouldPushAgain = viewState.isPushQueued && isPushed
+
+	viewState.isPushQueued = false
+
+	if (reply === null) showBanner(`Could not reach server.`, false)
+	else if (isRejected) showBanner(`Server rejected token (401). Enter a valid read-write token.${wasAutoPushOn ? ` Push every change was turned off.` : ``}`, false)
+	else showBanner(isPushed ? `Pushed to server.` : `Server error (${reply.status}).`, isPushed)
+
+	if (shouldPushAgain) pushStateToServer(true)
+}
+
+// Uses the read-write token when there is one, otherwise the read-only token. The server copy goes through the same upgrade and checks as an imported backup, then the same prompt. A push that was waiting is dropped, because what to keep is decided by the prompt.
+let pullStateFromServer = async (isAutomatic = false) => {
+	if (viewState.isSyncing) return isAutomatic ? undefined : showBanner(`Another sync is still running.`, false)
+
+	let tokenKey = loadRelayToken(relayWriteTokenKey) === `` ? relayReadTokenKey : relayWriteTokenKey
+	let token = loadRelayToken(tokenKey)
+
+	if (token === ``) return showBanner(isAutomatic ? `Pull on load needs a token. Enter one in the Share sheet.` : `Enter a token first.`, false)
+
+	viewState.isSyncing = true
+
+	if (!isAutomatic) render()
+
+	let reply = await requestRelay(`GET`, token, null)
+
+	viewState.isPushQueued = false
+
+	if (reply !== null && reply.status === 401) clearRelayToken(tokenKey)
+
+	endSync(isAutomatic)
+
+	if (reply === null) return showBanner(`Could not reach server.`, false)
+	if (reply.status === 401) return showBanner(`Server rejected the ${tokenKey === relayWriteTokenKey ? `read-write` : `read-only`} token (401). Enter a valid token.`, false)
+	if (reply.status === 404) return showBanner(`No save state found on server yet.`, false)
+	if (!reply.isOk) return showBanner(`Server error (${reply.status}).`, false)
+
+	let pulledState = null
+
+	try {
+		pulledState = upgradeState(JSON.parse(reply.text))
+	} catch (error) {
+		return showBanner(`The server's data could not be read, so nothing was changed.`, false)
+	}
+
+	if (!validateImportedState(pulledState).isOk) return showBanner(`The server's data is not a valid inventory, so nothing was changed.`, false)
+
+	askToReplaceState(pulledState, `server`)
+}
+
+// Switching push every change on needs the read-write token and a confirmation that spells out the risk. Cancelling puts the box back to off.
+let toggleAutoPush = (isChecked) => {
+	if (!isChecked) return saveFlag(autoPushKey, false)
+
+	if (loadRelayToken(relayWriteTokenKey) === ``) {
+		render()
+
+		return showBanner(`Push every change needs the read-write token. Enter it first.`, false)
+	}
+
+	if (!confirm(`Push every change to the server?\n\nEvery change made on this device will be sent to the server straight away and will replace the server copy, with no prompt and no undo. Anything changed on another device that this device has not pulled yet will be overwritten.\n\nOnly turn this on if this device is the master copy.`)) return render()
+
+	saveFlag(autoPushKey, true)
+}
+
+let toggleAutoPull = (isChecked) => saveFlag(autoPullKey, isChecked)
 
 let updateCopyButton = () => {
 	let buttonElement = document.getElementById(`copy-stock-button`)
@@ -666,7 +911,9 @@ state = loaded.state
 viewState.loadWarning = loaded.warning
 render()
 
+if (loadFlag(autoPullKey)) pullStateFromServer(true)
+
 // Refits the overview cells when the window size or orientation changes, unless a sheet is open and a re-render would interrupt typing.
 window.addEventListener(`resize`, () => {
-	if (viewState.openLocation === null && viewState.heldModal === null && viewState.productEdit === null) render()
+	if (viewState.openLocation === null && viewState.heldModal === null && viewState.productEdit === null && !viewState.isTransferOpen) render()
 })

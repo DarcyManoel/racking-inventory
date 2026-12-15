@@ -723,3 +723,60 @@ let sortBatchesOldestFirst = (batches, now = new Date()) => {
 
 	return [...batches].sort((first, second) => makeBatchTime(first) === makeBatchTime(second) ? 0 : makeBatchTime(first) - makeBatchTime(second))
 }
+
+// The counts shown when two inventories are compared. Held pallets count as spaces holding stock as well as in their own line.
+let summariseStateTotals = (state) => {
+	let totals = {
+		productCount: state.products.length,
+		boxCount: 0,
+		occupiedSpaceCount: 0,
+		roomCount: state.rooms.length,
+		rackCount: state.rooms.reduce((rackCount, room) => rackCount + room.racks.length, 0),
+		heldPalletCount: state.heldSpaces.length
+	}
+	let addSpace = (space) => {
+		if (space.entries.length > 0) totals.occupiedSpaceCount++
+
+		space.entries.forEach(entry => entry.batches.forEach(batch => totals.boxCount += batch.boxCount))
+	}
+
+	forEachSpace(state, addSpace)
+	state.heldSpaces.forEach(addSpace)
+
+	return totals
+}
+
+let makeProductNameListText = (products) => products.slice(0, 5).map(product => makeProductHeading(product)).join(`, `) + (products.length > 5 ? ` and ${products.length - 5} more` : ``)
+
+// Compares two inventories and lists in plain words what replacing the first with the second would change. Only the products, rooms and held pallets count, so the saved time and the next product number never make two matching inventories look different.
+let describeInventoryChanges = (currentState, incomingState) => {
+	let makeComparable = (state) => JSON.stringify([state.products, state.rooms, state.heldSpaces])
+	let result = {
+		hasChanges: makeComparable(currentState) !== makeComparable(incomingState),
+		lines: []
+	}
+
+	if (!result.hasChanges) return result
+
+	let currentTotals = summariseStateTotals(currentState)
+	let incomingTotals = summariseStateTotals(incomingState)
+	let totalRows = [[`productCount`, `Products`], [`boxCount`, `Boxes counted`], [`occupiedSpaceCount`, `Spaces holding stock`], [`roomCount`, `Rooms`], [`rackCount`, `Racks`], [`heldPalletCount`, `Held pallets`]]
+	let addedProducts = incomingState.products.filter(product => findProduct(currentState, product.id) === null)
+	let removedProducts = currentState.products.filter(product => findProduct(incomingState, product.id) === null)
+	let editedProductCount = incomingState.products.filter(product => {
+		let currentProduct = findProduct(currentState, product.id)
+
+		return currentProduct !== null && (currentProduct.name !== product.name || determineProductColour(currentProduct) !== determineProductColour(product))
+	}).length
+
+	totalRows.forEach(([totalName, label]) => {
+		if (currentTotals[totalName] !== incomingTotals[totalName]) result.lines.push(`${label}: ${currentTotals[totalName]} \u2192 ${incomingTotals[totalName]}`)
+	})
+
+	if (addedProducts.length > 0) result.lines.push(`Products added: ${makeProductNameListText(addedProducts)}`)
+	if (removedProducts.length > 0) result.lines.push(`Products removed: ${makeProductNameListText(removedProducts)}`)
+	if (editedProductCount > 0) result.lines.push(`Products renamed or recoloured: ${editedProductCount}`)
+	if (result.lines.length === 0) result.lines.push(`Some details differ, such as batch codes, positions or space settings.`)
+
+	return result
+}
